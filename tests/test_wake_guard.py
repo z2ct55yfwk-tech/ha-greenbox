@@ -52,6 +52,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.box._write_generation = 0
         self.box.last_wake = None
         self.writes = []
+        self.disconnects = 0
         self.sessions = []
         self.reply = FULL
         module.READ_TIMEOUT = 0.005
@@ -68,6 +69,12 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
         async def start(char, callback):
             client.callback = callback
+            if isinstance(sample, BaseException):
+                emit(DARK)
+                self.late = emit
+                raise sample
+            if hasattr(self, "late"):
+                self.late(FULL)
             emit(sample)
             if self.sessions and self.sessions[0] == "manual":
                 self.sessions.pop(0)
@@ -78,12 +85,45 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             asyncio.get_running_loop().call_soon(emit, self.reply)
 
         async def disconnect():
+            self.disconnects += 1
             client.is_connected = False
 
         client.start_notify = start
         client.write_gatt_char = write
         client.disconnect = disconnect
         return client
+
+    async def test_retry_subscription(self):
+        self.sessions = [RuntimeError("GATT 133"), FULL]
+        self.assertEqual((await self.box._async_update_data())["O"], 0)
+        self.assertEqual(self.disconnects, 2)
+        self.assertEqual(self.writes, [])
+
+    async def test_retry_before_command_only(self):
+        self.sessions = [OSError("lost link"), []]
+        await self.box.async_write({"O": 1})
+        self.assertEqual(self.writes, [("O", 1)])
+        self.assertEqual(self.disconnects, 2)
+
+    async def test_subscription_limit(self):
+        self.sessions = [OSError(), OSError()]
+        with self.assertRaises(OSError):
+            await self.box.async_write({"O": 1})
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.disconnects, 2)
+
+    async def test_no_wake_after_failed_subscription_or_late_data(self):
+        self.sessions = [OSError(), DARK, DARK, DARK]
+        with self.assertRaises(RuntimeError):
+            await self.box._async_update_data()
+        self.assertEqual(self.writes, [])
+
+    async def test_cancel_during_subscription(self):
+        self.sessions = [asyncio.CancelledError()]
+        with self.assertRaises(asyncio.CancelledError):
+            await self.box._async_update_data()
+        self.assertEqual(self.disconnects, 1)
+        self.assertEqual(self.writes, [])
 
     async def test_noisy_reads(self):
         for first in ([], DARK, [("2", 0)], [("O", 3)], DARK + DARK):
