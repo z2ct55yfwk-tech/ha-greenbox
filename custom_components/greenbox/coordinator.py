@@ -50,6 +50,26 @@ def notification_loop_missing(counts: dict[str, int]) -> bool:
 type GreenBoxConfigEntry = ConfigEntry[GreenBoxCoordinator]
 
 
+class WakeEvidence:
+    """Evidence from independent connections within one polling cycle only."""
+
+    def __init__(self) -> None:
+        self.samples = 0
+        self.dark_channels: set[str] = set()
+        self.blocked = False
+
+    def observe(self, registers: dict[str, int], counts: dict[str, int]) -> bool:
+        """Require two stalled sessions and all three LED channels seen at zero."""
+        if self.blocked or not counts:
+            return False
+        if not notification_loop_missing(counts) or any(registers.get(c, 0) for c in CHANNELS):
+            self.blocked = True
+            return False
+        self.samples += 1
+        self.dark_channels.update(c for c in CHANNELS if registers.get(c) == 0)
+        return self.samples >= 2 and self.dark_channels.issuperset(CHANNELS)
+
+
 class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
     def __init__(self, hass: HomeAssistant, entry: GreenBoxConfigEntry, address: str) -> None:
         super().__init__(
@@ -60,16 +80,18 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
         # When the notification loop was last restarted (see _wake); shown by a diagnostic sensor
         # so that automations can tell "light off after a power cut" from "switched off by someone".
         self.last_wake: datetime | None = None
+        self._write_generation = 0
 
     async def _async_update_data(self) -> dict[str, int]:
         try:
-            previous_wake = self.last_wake
+            evidence = WakeEvidence()
+            generation = self._write_generation
             for attempt in range(1, MAX_READ_ATTEMPTS + 1):
                 try:
                     # A reconnect can expose a different subset of registers.
                     # Do not publish partial/stale state or wait another full
                     # polling interval just because the first read was incomplete.
-                    return await self._session([], allow_wake=self.last_wake == previous_wake)
+                    return await self._session([], evidence=evidence, generation=generation)
                 except IncompleteData as err:
                     if attempt == MAX_READ_ATTEMPTS:
                         raise
@@ -88,9 +110,15 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
             frames.append(build_frame(REG_STATUS, values[REG_STATUS]))
         # A failed readback must never issue an unsolicited O=0 after an explicit
         # write (especially O=1), or resend a command whose outcome is unknown.
-        self.async_set_updated_data(await self._session(frames, allow_wake=False))
+        self._write_generation += 1
+        try:
+            self.async_set_updated_data(await self._session(frames))
+        finally:
+            self._write_generation += 1
 
-    async def _session(self, frames: list[bytes], *, allow_wake: bool) -> dict[str, int]:
+    async def _session(
+        self, frames: list[bytes], *, evidence: WakeEvidence | None = None, generation: int = -1
+    ) -> dict[str, int]:
         async with self._lock:
             device = bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
             if device is None:
@@ -122,13 +150,30 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
                 try:
                     await asyncio.wait_for(done.wait(), READ_TIMEOUT)
                 except TimeoutError:
-                    if allow_wake and not frames and client.is_connected and notification_loop_missing(counts):
-                        # Before concluding, give a lossy link a second window to show a repeat or O.
-                        try:
-                            await asyncio.wait_for(done.wait(), READ_TIMEOUT)
-                        except TimeoutError:
-                            if client.is_connected and notification_loop_missing(counts):
-                                await self._wake(client, registers, counts, done)
+                    if (
+                        evidence is not None
+                        and not frames
+                        and not evidence.blocked
+                        and generation == self._write_generation
+                    ):
+                        if not client.is_connected:
+                            evidence.blocked = True
+                        elif evidence.samples and notification_loop_missing(counts):
+                            # On a confirming connection, allow time for late status or repeats.
+                            try:
+                                await asyncio.wait_for(done.wait(), READ_TIMEOUT)
+                            except TimeoutError:
+                                if (
+                                    client.is_connected
+                                    and generation == self._write_generation
+                                    and evidence.observe(registers, counts)
+                                ):
+                                    evidence.blocked = True
+                                    await self._wake(client, registers, counts, done)
+                                elif not client.is_connected:
+                                    evidence.blocked = True
+                        else:
+                            evidence.observe(registers, counts)
                     if not all(r in registers for r in REQUIRED):
                         raise IncompleteData(f"Incomplete data from GreenBox: {registers}") from None
             finally:
@@ -148,7 +193,7 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
         are not used. Whoever controls the light (app, automation) switches it on again.
         """
         _LOGGER.warning(
-            "GreenBox %s sent each register only once (%s) and no notification loop, "
+            "GreenBox %s stalled on multiple connections with all LED channels observed at zero (%s), "
             "as after a power cut; writing O=0 (light off) once to restart it",
             self.address,
             ", ".join(sorted(counts)),
