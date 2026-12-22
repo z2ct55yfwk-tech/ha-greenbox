@@ -120,10 +120,6 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
         self, frames: list[bytes], *, evidence: WakeEvidence | None = None, generation: int = -1
     ) -> dict[str, int]:
         async with self._lock:
-            device = bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
-            if device is None:
-                raise UpdateFailed("GreenBox not in Bluetooth range")
-            client = await establish_connection(BleakClientWithServiceCache, device, device.name or "GreenBox")
             registers: dict[str, int] = {}
             counts: dict[str, int] = {}
             done = asyncio.Event()
@@ -139,8 +135,41 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
                 if sent and all(r in registers for r in REQUIRED) and len(registers) >= 12:
                     done.set()
 
+            # Keep the lock across both subscription attempts. No command has
+            # been sent yet. Isolate late packets from the abandoned connection.
+            active = None
+            for attempt in range(2):
+                device = bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
+                if device is None:
+                    raise UpdateFailed("GreenBox not in Bluetooth range")
+                client = await establish_connection(BleakClientWithServiceCache, device, device.name or "GreenBox")
+                active = object()
+
+                def receive(char, data, token=active):
+                    if token is active:
+                        on_notify(char, data)
+
+                subscribed = False
+                try:
+                    await client.start_notify(CHAR_REGISTERS, receive)
+                    subscribed = True
+                    break
+                except Exception:  # noqa: BLE001 - proxy and native BLE backends raise different errors
+                    if attempt:
+                        raise
+                    if evidence is not None:
+                        evidence.blocked = True
+                    _LOGGER.debug("GreenBox %s notification setup failed, retrying once", self.address, exc_info=True)
+                finally:
+                    if not subscribed:
+                        active = None
+                        await client.disconnect()
+                registers.clear()
+                counts.clear()
+                done.clear()
+                await asyncio.sleep(READ_RETRY_DELAY)
+
             try:
-                await client.start_notify(CHAR_REGISTERS, on_notify)
                 for frame in frames:
                     await client.write_gatt_char(CHAR_REGISTERS, frame, response=False)
                 if frames:
@@ -177,6 +206,7 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
                     if not all(r in registers for r in REQUIRED):
                         raise IncompleteData(f"Incomplete data from GreenBox: {registers}") from None
             finally:
+                active = None
                 await client.disconnect()
             return registers
 
@@ -211,3 +241,4 @@ class GreenBoxCoordinator(DataUpdateCoordinator[dict[str, int]]):
             await asyncio.wait_for(done.wait(), READ_TIMEOUT)
         except TimeoutError:
             _LOGGER.warning("GreenBox %s: notification loop did not start after writing O", self.address)
+
